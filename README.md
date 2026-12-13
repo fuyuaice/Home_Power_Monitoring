@@ -32,7 +32,7 @@ flake の NixOS モジュールを使う。
 
 ```nix
 # flake.nix (システム側)
-inputs.switchbot-ble-monitor.url = "github:<user>/Home_Power_Monitoring";
+inputs.switchbot-ble-monitor.url = "github:fuyualice/SwitchBot_BLE_Monitor";
 
 # configuration
 imports = [ inputs.switchbot-ble-monitor.nixosModules.default ];
