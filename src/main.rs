@@ -1,143 +1,286 @@
-use base64::{Engine as _, engine::general_purpose};
+//! SwitchBot デバイス（Plug Mini / 温湿度計）の BLE アドバタイズを常時受信し、
+//! 一定間隔で最新値を InfluxDB に書き込む。
+//!
+//! Linux では btleplug が D-Bus 経由で BlueZ を利用する。
+
+mod parser;
+
+use btleplug::api::{Central, CentralEvent, Manager as _, Peripheral as _, ScanFilter};
+use btleplug::platform::{Adapter, Manager, PeripheralId};
 use dotenvy::dotenv;
-use hmac::{Hmac, Mac};
-use reqwest;
-use reqwest::header::{HeaderMap, HeaderValue};
-use serde::Deserialize;
-use sha2::Sha256;
+use futures::StreamExt;
+use parser::{Model, Reading};
+use std::collections::HashMap;
 use std::env;
-use std::time::{SystemTime, UNIX_EPOCH};
-use uuid::Uuid;
+use std::error::Error;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Deserialize, Debug)]
-struct Response {
-    body: SwitchBotPlugMini,
+type BoxError = Box<dyn Error + Send + Sync>;
+
+struct Config {
+    influxdb_url: reqwest::Url,
+    influxdb_token: String,
+    interval: Duration,
+    /// MAC アドレス(大文字) -> 表示名。空なら検出した全 SwitchBot デバイスを記録する。
+    devices: HashMap<String, String>,
 }
 
-#[derive(Deserialize, Debug)]
-struct SwitchBotPlugMini {
-    voltage: f64,
-    weight: f64,
-    electricityOfDay: i64,
-    electricCurrent: f64,
+impl Config {
+    fn from_env() -> Result<Self, BoxError> {
+        let influxdb_url = with_second_precision(
+            &env::var("INFLUXDB_URL").map_err(|_| "INFLUXDB_URL must be set.")?,
+        )?;
+        let influxdb_token =
+            env::var("INFLUXDB_TOKEN").map_err(|_| "INFLUXDB_TOKEN must be set.")?;
+        let interval = env::var("WRITE_INTERVAL_SECS")
+            .ok()
+            .map(|s| s.parse::<u64>())
+            .transpose()?
+            .unwrap_or(60);
+        // 例: SWITCHBOT_DEVICES="AA:BB:CC:DD:EE:FF=living_plug,11:22:33:44:55:66=bedroom"
+        let devices = env::var("SWITCHBOT_DEVICES")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|entry| {
+                let (mac, name) = entry.split_once('=').unwrap_or((entry, entry));
+                (mac.trim().to_uppercase(), name.trim().to_string())
+            })
+            .collect();
+        Ok(Self {
+            influxdb_url,
+            influxdb_token,
+            interval: Duration::from_secs(interval.max(1)),
+            devices,
+        })
+    }
 }
 
-async fn generate_switchbot_headers(
-    token: &str,
-    secret: &str,
-) -> Result<HeaderMap, Box<dyn std::error::Error>> {
-    let nonce = Uuid::new_v4();
-    let t = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-
-    let string_to_sign = format!("{}{}{}", token, t, nonce);
-
-    // HMAC-SHA256 署名
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC can take key of any size");
-    mac.update(string_to_sign.as_bytes());
-    let result = mac.finalize().into_bytes();
-
-    //// Base64 エンコード
-    let sign = general_purpose::STANDARD.encode(result);
-
-    // リクエスト送信例 (SwitchBot デバイスリスト取得)
-    let mut headers = HeaderMap::new();
-    headers.insert("Authorization", HeaderValue::from_str(token).unwrap());
-    headers.insert("sign", HeaderValue::from_str(&sign).unwrap());
-    headers.insert("t", HeaderValue::from_str(&t.to_string()).unwrap());
-    headers.insert("nonce", HeaderValue::from_str(&nonce.to_string()).unwrap());
-
-    Ok(headers)
+/// タイムスタンプは秒単位で送るので、write URL の precision を s に揃える。
+/// 未指定なら付け足し、s 以外が指定されていればエラーにする
+/// （InfluxDB の既定は ns で、そのままだと 1970 年付近に記録されてしまう）。
+fn with_second_precision(url: &str) -> Result<reqwest::Url, BoxError> {
+    let mut url = reqwest::Url::parse(url).map_err(|e| format!("INFLUXDB_URL is invalid: {e}"))?;
+    match url.query_pairs().find(|(k, _)| k == "precision") {
+        Some((_, v)) if v == "s" => {}
+        Some((_, v)) => {
+            return Err(format!("INFLUXDB_URL must use precision=s (got precision={v}).").into());
+        }
+        None => {
+            url.query_pairs_mut().append_pair("precision", "s");
+        }
+    }
+    Ok(url)
 }
 
-async fn get_device_list(token: &str, secret: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let headers = generate_switchbot_headers(&token, &secret).await?;
-    let client = reqwest::Client::builder()
-        .default_headers(headers)
-        .build()?;
-    let resp = client
-        .get("https://api.switch-bot.com/v1.1/devices")
-        .send()
-        .await?;
-
-    let body = resp.text().await?;
-    println!("{}", body);
-
-    Ok(())
-}
-
-async fn get_data(
-    switchbot_url: &str,
-    switchbot_token: &str,
-    switchbot_secret: &str,
-) -> SwitchBotPlugMini {
-    let headers = generate_switchbot_headers(&switchbot_token, &switchbot_secret)
-        .await
-        .unwrap();
-    let client = reqwest::Client::builder()
-        .default_headers(headers)
-        .build()
-        .unwrap();
-    let response = client.get(switchbot_url).send().await.unwrap();
-
-    let body = response.text().await.unwrap();
-    //println!("{}", body);
-    let parsed: Response = serde_json::from_str(&body).unwrap();
-    println!("{:?}", parsed);
-
-    parsed.body
-}
-
-async fn upload_data_influxdb(
-    url: &str,
-    token: &str,
-    data: SwitchBotPlugMini,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let client = reqwest::Client::new();
-
-    let plugmini_data = format!(
-        "PlugMini voltage={},weight={},electricityOfDay={},electricCurrent={} {}",
-        data.voltage,
-        data.weight,
-        data.electricityOfDay,
-        data.electricCurrent,
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    );
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "Authorization",
-        HeaderValue::from_str(&format!("Token {}", token)).unwrap(),
-    );
-
-    let request = client
-        .post(url)
-        .headers(headers)
-        .body(plugmini_data)
-        .send()
-        .await?;
-
-    let body = request.text().await?;
-    println!("{}", body);
-
-    Ok(())
+struct Latest {
+    name: String,
+    reading: Reading,
+    rssi: Option<i16>,
+    received_at: SystemTime,
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), BoxError> {
     dotenv().ok();
-    let switchbot_url = env::var("SWITCHBOT_URL").expect("SWITCHBOT_URL must be set.");
-    let switchbot_token = env::var("SWITCHBOT_TOKEN").expect("SWITCHBOT_TOKEN must be set.");
-    let switchbot_secret = env::var("SWITCHBOT_SECRET").expect("SWITCHBOT_SECRET must be set.");
-    let influxdb_url = env::var("INFLUXDB_URL").expect("INFLUXDB_URL must be set.");
-    let influxdb_token = env::var("INFLUXDB_TOKEN").expect("INFLUXDB_TOKEN must be set.");
+    let config = Config::from_env()?;
 
-    //get_device_list(&switchbot_token, &switchbot_secret).await;
-    let switchbot_data = get_data(&switchbot_url, &switchbot_token, &switchbot_secret).await;
-    upload_data_influxdb(&influxdb_url, &influxdb_token, switchbot_data)
-        .await
-        .unwrap()
+    let manager = Manager::new().await?;
+    let central = manager
+        .adapters()
+        .await?
+        .into_iter()
+        .next()
+        .ok_or("Bluetooth adapter not found.")?;
+    println!("Using adapter: {}", central.adapter_info().await?);
+
+    let mut events = central.events().await?;
+    central.start_scan(ScanFilter::default()).await?;
+
+    let client = reqwest::Client::new();
+    // アドバタイズ毎に Service Data が載るとは限らないので、判定した種別を覚えておく
+    let mut models: HashMap<String, Model> = HashMap::new();
+    let mut latest: HashMap<String, Latest> = HashMap::new();
+    let mut ticker = tokio::time::interval(config.interval);
+    ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            event = events.next() => {
+                let Some(event) = event else {
+                    return Err("BLE event stream closed.".into());
+                };
+                if let Some(id) = peripheral_id(&event)
+                    && let Err(e) = handle_advertisement(&central, &id, &config, &mut models, &mut latest).await {
+                        eprintln!("failed to read advertisement: {e}");
+                    }
+            }
+            _ = ticker.tick() => {
+                if let Err(e) = flush(&client, &config, &latest).await {
+                    eprintln!("failed to write to InfluxDB: {e}");
+                }
+            }
+        }
+    }
+}
+
+fn peripheral_id(event: &CentralEvent) -> Option<PeripheralId> {
+    match event {
+        CentralEvent::DeviceDiscovered(id)
+        | CentralEvent::DeviceUpdated(id)
+        | CentralEvent::ManufacturerDataAdvertisement { id, .. }
+        | CentralEvent::ServiceDataAdvertisement { id, .. }
+        | CentralEvent::RssiUpdate { id, .. } => Some(id.clone()),
+        _ => None,
+    }
+}
+
+async fn handle_advertisement(
+    central: &Adapter,
+    id: &PeripheralId,
+    config: &Config,
+    models: &mut HashMap<String, Model>,
+    latest: &mut HashMap<String, Latest>,
+) -> Result<(), BoxError> {
+    let peripheral = central.peripheral(id).await?;
+    let Some(props) = peripheral.properties().await? else {
+        return Ok(());
+    };
+    let mac = props.address.to_string().to_uppercase();
+
+    let name = if config.devices.is_empty() {
+        mac.clone()
+    } else {
+        match config.devices.get(&mac) {
+            Some(name) => name.clone(),
+            None => return Ok(()),
+        }
+    };
+
+    if let Some(model) = parser::model_of(&props.service_data)
+        && models.insert(mac.clone(), model).is_none()
+    {
+        println!("Found SwitchBot {model:?}: {mac} ({name})");
+    }
+    let Some(&model) = models.get(&mac) else {
+        return Ok(());
+    };
+    if let Some(reading) = parser::parse(model, &props.manufacturer_data, &props.service_data) {
+        latest.insert(
+            mac,
+            Latest {
+                name,
+                reading,
+                rssi: props.rssi,
+                received_at: SystemTime::now(),
+            },
+        );
+    }
+    Ok(())
+}
+
+async fn flush(
+    client: &reqwest::Client,
+    config: &Config,
+    latest: &HashMap<String, Latest>,
+) -> Result<(), BoxError> {
+    let now = SystemTime::now();
+    // 2 周期以上アドバタイズが届いていないデバイスは古い値を書き込まない
+    let stale = config.interval * 2;
+    let body: Vec<String> = latest
+        .iter()
+        .filter(|(_, l)| now.duration_since(l.received_at).unwrap_or_default() <= stale)
+        .map(|(mac, l)| to_line_protocol(mac, l))
+        .collect();
+    if body.is_empty() {
+        println!("No fresh data to write.");
+        return Ok(());
+    }
+
+    let resp = client
+        .post(config.influxdb_url.clone())
+        .header("Authorization", format!("Token {}", config.influxdb_token))
+        .body(body.join("\n"))
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("{status}: {}", resp.text().await.unwrap_or_default()).into());
+    }
+    println!("Wrote {} point(s).", body.len());
+    Ok(())
+}
+
+fn to_line_protocol(mac: &str, l: &Latest) -> String {
+    let (measurement, mut fields) = match &l.reading {
+        Reading::PlugMini { is_on, power } => (
+            "PlugMini",
+            vec![format!("power={power}"), format!("is_on={is_on}")],
+        ),
+        Reading::Meter {
+            temperature,
+            humidity,
+            battery,
+            co2,
+        } => {
+            let mut f = vec![
+                format!("temperature={temperature}"),
+                format!("humidity={humidity}i"),
+            ];
+            if let Some(b) = battery {
+                f.push(format!("battery={b}i"));
+            }
+            if let Some(c) = co2 {
+                f.push(format!("co2={c}i"));
+            }
+            ("Meter", f)
+        }
+    };
+    if let Some(rssi) = l.rssi {
+        fields.push(format!("rssi={rssi}i"));
+    }
+    let ts = l
+        .received_at
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format!(
+        "{measurement},device={},mac={} {} {ts}",
+        escape_tag(&l.name),
+        escape_tag(mac),
+        fields.join(",")
+    )
+}
+
+fn escape_tag(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace(',', "\\,")
+        .replace('=', "\\=")
+        .replace(' ', "\\ ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_second_precision;
+
+    #[test]
+    fn precision_is_appended_when_missing() {
+        let url = with_second_precision("http://localhost:8086/api/v2/write?org=home&bucket=power")
+            .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "http://localhost:8086/api/v2/write?org=home&bucket=power&precision=s"
+        );
+    }
+
+    #[test]
+    fn precision_s_is_kept() {
+        let src = "http://localhost:8086/api/v2/write?org=home&bucket=power&precision=s";
+        assert_eq!(with_second_precision(src).unwrap().as_str(), src);
+    }
+
+    #[test]
+    fn other_precision_is_rejected() {
+        assert!(with_second_precision("http://localhost:8086/api/v2/write?precision=ns").is_err());
+    }
 }
