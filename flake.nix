@@ -31,6 +31,14 @@
       nixosModules.default = { config, lib, pkgs, ... }:
         let
           cfg = config.services.switchbot-ble-monitor;
+          # 受信が途絶えて終了したとき（終了コード 75）だけ、bluetooth も再起動する。待たずに頼むだけなので、
+          # このサービスは RestartSec のあと、bluetooth が上がってから起動し直す
+          recover = pkgs.writeShellScript "switchbot-ble-recover" ''
+            if [ "''${EXIT_STATUS:-}" = 75 ]; then
+              echo "restarting bluetooth.service"
+              ${config.systemd.package}/bin/systemctl --no-block restart bluetooth.service
+            fi
+          '';
         in
         {
           options.services.switchbot-ble-monitor = {
@@ -51,6 +59,12 @@
               type = lib.types.ints.positive;
               default = 60;
               description = "InfluxDB に書き込む間隔（秒）。";
+            };
+
+            stallTimeout = lib.mkOption {
+              type = lib.types.ints.unsigned;
+              default = 300;
+              description = "この秒数、対象のデバイスを1件も受信できなければ、bluetooth ごと再起動する（0 なら見張らない）。";
             };
 
             devices = lib.mkOption {
@@ -79,11 +93,13 @@
               environment = {
                 INFLUXDB_URL = cfg.influxdbUrl;
                 WRITE_INTERVAL_SECS = toString cfg.interval;
+                STALL_TIMEOUT_SECS = toString cfg.stallTimeout;
                 SWITCHBOT_DEVICES =
                   lib.concatStringsSep "," (lib.mapAttrsToList (mac: name: "${mac}=${name}") cfg.devices);
               };
               serviceConfig = {
                 ExecStart = lib.getExe cfg.package;
+                ExecStopPost = "+${recover}";   # bluetooth の再起動に root が要る
                 EnvironmentFile = cfg.environmentFile;
                 Restart = "always";
                 RestartSec = 10;

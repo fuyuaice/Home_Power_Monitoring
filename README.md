@@ -22,6 +22,7 @@ tags: `device`（`SWITCHBOT_DEVICES` で付けた名前。未設定なら MAC）
 | `INFLUXDB_URL` | ✓ | write API の URL。`precision` は省略すると `s` が付く（`s` 以外はエラー）。例: `http://localhost:8086/api/v2/write?org=home&bucket=power&precision=s` |
 | `INFLUXDB_TOKEN` | ✓ | InfluxDB のトークン |
 | `WRITE_INTERVAL_SECS` | | 書き込み間隔（秒、既定 60） |
+| `STALL_TIMEOUT_SECS` | | この秒数、対象のデバイスを1件も受信できなければ終了コード 75 で終了する（既定 300、0 で無効） |
 | `SWITCHBOT_DEVICES` | | `MAC=名前` のカンマ区切り。設定するとそのデバイスのみ記録。例: `AA:BB:CC:DD:EE:FF=living_plug,11:22:33:44:55:66=bedroom` |
 
 開発時は `.env` に書けば読み込まれる。
@@ -46,6 +47,8 @@ services.switchbot-ble-monitor = {
   };
 };
 ```
+
+スキャン中のまま受信だけが止まることがあるので、`stallTimeout`（既定 300 秒）のあいだ1件も受信できなければ、`bluetooth.service` ごと再起動する。対象のデバイスの電源がすべて切れているあいだも、この間隔で再起動を繰り返す。
 
 `hardware.bluetooth.enable = true` はモジュールが設定する。ログは `journalctl -u switchbot-ble-monitor -f`。
 

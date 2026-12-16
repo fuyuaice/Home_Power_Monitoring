@@ -13,14 +13,19 @@ use parser::{Model, Reading};
 use std::collections::HashMap;
 use std::env;
 use std::error::Error;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type BoxError = Box<dyn Error + Send + Sync>;
+
+/// 受信が途絶えたときの終了コード。NixOS モジュールの ExecStopPost がこれを見て bluetooth も再起動する
+const EXIT_STALLED: i32 = 75;
 
 struct Config {
     influxdb_url: reqwest::Url,
     influxdb_token: String,
     interval: Duration,
+    /// この時間、対象のデバイスを1件も受信できなければ終了する（0 なら終了しない）
+    stall_timeout: Duration,
     /// MAC アドレス(大文字) -> 表示名。空なら検出した全 SwitchBot デバイスを記録する。
     devices: HashMap<String, String>,
 }
@@ -37,6 +42,11 @@ impl Config {
             .map(|s| s.parse::<u64>())
             .transpose()?
             .unwrap_or(60);
+        let stall_timeout = env::var("STALL_TIMEOUT_SECS")
+            .ok()
+            .map(|s| s.parse::<u64>())
+            .transpose()?
+            .unwrap_or(300);
         // 例: SWITCHBOT_DEVICES="AA:BB:CC:DD:EE:FF=living_plug,11:22:33:44:55:66=bedroom"
         let devices = env::var("SWITCHBOT_DEVICES")
             .unwrap_or_default()
@@ -51,6 +61,7 @@ impl Config {
             influxdb_url,
             influxdb_token,
             interval: Duration::from_secs(interval.max(1)),
+            stall_timeout: Duration::from_secs(stall_timeout),
             devices,
         })
     }
@@ -103,6 +114,7 @@ async fn main() -> Result<(), BoxError> {
     let mut latest: HashMap<String, Latest> = HashMap::new();
     let mut ticker = tokio::time::interval(config.interval);
     ticker.tick().await;
+    let mut last_received = Instant::now();
 
     loop {
         tokio::select! {
@@ -110,18 +122,31 @@ async fn main() -> Result<(), BoxError> {
                 let Some(event) = event else {
                     return Err("BLE event stream closed.".into());
                 };
-                if let Some(id) = peripheral_id(&event)
-                    && let Err(e) = handle_advertisement(&central, &id, &config, &mut models, &mut latest).await {
-                        eprintln!("failed to read advertisement: {e}");
+                if let Some(id) = peripheral_id(&event) {
+                    match handle_advertisement(&central, &id, &config, &mut models, &mut latest).await {
+                        Ok(true) => last_received = Instant::now(),
+                        Ok(false) => {}
+                        Err(e) => eprintln!("failed to read advertisement: {e}"),
                     }
+                }
             }
             _ = ticker.tick() => {
                 if let Err(e) = flush(&client, &config, &latest).await {
                     eprintln!("failed to write to InfluxDB: {e}");
                 }
+                // スキャン中のまま、エラーも出さずに受信だけが止まることがある。自分では気づけないので終了して立て直す
+                let silent = last_received.elapsed();
+                if is_stalled(silent, config.stall_timeout) {
+                    eprintln!("No advertisement for {}s. Exiting to restart the scan.", silent.as_secs());
+                    std::process::exit(EXIT_STALLED);
+                }
             }
         }
     }
+}
+
+fn is_stalled(silent: Duration, timeout: Duration) -> bool {
+    !timeout.is_zero() && silent >= timeout
 }
 
 fn peripheral_id(event: &CentralEvent) -> Option<PeripheralId> {
@@ -135,16 +160,17 @@ fn peripheral_id(event: &CentralEvent) -> Option<PeripheralId> {
     }
 }
 
+/// 対象のデバイスの値を読めたら true
 async fn handle_advertisement(
     central: &Adapter,
     id: &PeripheralId,
     config: &Config,
     models: &mut HashMap<String, Model>,
     latest: &mut HashMap<String, Latest>,
-) -> Result<(), BoxError> {
+) -> Result<bool, BoxError> {
     let peripheral = central.peripheral(id).await?;
     let Some(props) = peripheral.properties().await? else {
-        return Ok(());
+        return Ok(false);
     };
     let mac = props.address.to_string().to_uppercase();
 
@@ -153,7 +179,7 @@ async fn handle_advertisement(
     } else {
         match config.devices.get(&mac) {
             Some(name) => name.clone(),
-            None => return Ok(()),
+            None => return Ok(false),
         }
     };
 
@@ -163,20 +189,21 @@ async fn handle_advertisement(
         println!("Found SwitchBot {model:?}: {mac} ({name})");
     }
     let Some(&model) = models.get(&mac) else {
-        return Ok(());
+        return Ok(false);
     };
-    if let Some(reading) = parser::parse(model, &props.manufacturer_data, &props.service_data) {
-        latest.insert(
-            mac,
-            Latest {
-                name,
-                reading,
-                rssi: props.rssi,
-                received_at: SystemTime::now(),
-            },
-        );
-    }
-    Ok(())
+    let Some(reading) = parser::parse(model, &props.manufacturer_data, &props.service_data) else {
+        return Ok(false);
+    };
+    latest.insert(
+        mac,
+        Latest {
+            name,
+            reading,
+            rssi: props.rssi,
+            received_at: SystemTime::now(),
+        },
+    );
+    Ok(true)
 }
 
 async fn flush(
@@ -261,7 +288,16 @@ fn escape_tag(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::with_second_precision;
+    use super::{is_stalled, with_second_precision};
+    use std::time::Duration;
+
+    #[test]
+    fn stalls_only_after_timeout() {
+        let s = Duration::from_secs;
+        assert!(!is_stalled(s(299), s(300)));
+        assert!(is_stalled(s(300), s(300)));
+        assert!(!is_stalled(s(100_000), s(0)), "0 なら見張らない");
+    }
 
     #[test]
     fn precision_is_appended_when_missing() {
